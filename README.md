@@ -57,21 +57,31 @@ The scan-detection signatures were enabled, and `HOME_NET` was corrected so the 
 ![Retesting the scan after tuning](docs/screenshots/07-nmap-scan-retest-after-tuning.png)
 ![Suricata still generates no alert after tuning](docs/screenshots/08-suricata-still-no-alert-after-tuning.png)
 
-Despite both fixes, the scan was **still not detected**.
+Despite both fixes, the scan was **still not detected** — a third, deeper issue remained.
 
-### 5. Working hypothesis — signature staleness
+### 5. Root cause #3 — the running process wasn't listening on the right interface at all
 
-The remaining `-sS` signatures match on an *exact* TCP window size (e.g. `window:2048`, `window:1024`), values that reflect Nmap's behaviour circa 2010, when these signatures were written. Nmap 7.95 (the current version used in testing) very likely no longer produces those exact legacy window values, meaning even a fully enabled, correctly zoned, purpose-built signature can still miss a real scan simply because the scanning tool's fingerprint has drifted from what a 15-year-old rule expects.
+A live packet capture (`tcpdump`) confirmed Nmap's SYN packets were arriving with `win 1024` — an *exact* match for the enabled `ET SCAN NMAP -sS window 1024` signature — which ruled out signature staleness as the explanation and raised the real question: if the rule should match, why wasn't it firing?
 
-**Next validation step:** a live packet capture (`tcpdump`) to confirm the actual TCP window size Nmap 7.95 sends, compared against the hardcoded values the rules require — turning this from a hypothesis into direct evidence.
+The answer: Suricata is managed by a **systemd service** (`suricata.service`) configured to auto-restart. Every time the engine was manually restarted with the correct `-i ens37` flag during testing, systemd silently killed that process and relaunched its own default-configured instance in the background — one bound to `eth0`, an interface that **does not exist** on this VM (its real interfaces are `ens33` and `ens37`). The restart counter had silently climbed to 26 by the time this was caught. Every earlier "no detection" result was real, but for a reason unrelated to the rules or zoning: the actual running engine was never seeing the lab's traffic in the first place.
+
+### 6. Fix confirmed — detection now works
+
+The interface was corrected in `suricata.yaml`'s `af-packet` section and the service restarted properly through systemd rather than fought against manually:
+
+![Correcting the interface and restarting via systemd](docs/screenshots/09-interface-fix-and-service-restart.png)
+![Final validation scan](docs/screenshots/10-final-nmap-scan.png)
+![Suricata now correctly detects the scan — six alerts fired](docs/screenshots/11-suricata-detection-confirmed.png)
+
+The same `nmap -sS` scan now triggers **six real alerts**, including the predicted `ET SCAN NMAP -sS window 1024` signature and five further "suspicious inbound" alerts for ports the scan happened to touch (MySQL, VNC, PostgreSQL, Oracle, MSSQL). The tuned configuration is now a confirmed, working, reproducible baseline.
 
 ## Why this matters
 
-This is not a lab-configuration mistake — it's a real, demonstrated gap in how a widely-deployed, free, "industry standard" tool performs when run the way an under-resourced organisation actually would run it: installed, updated, and largely left alone. That's directly relevant to the kind of remote NT infrastructure (clinics, councils, small operations) this project is aimed at, and it's the motivating case for building a lightweight, purpose-built detector rather than assuming an off-the-shelf tool is sufficient.
+The "default Suricata missed the scan" result turned out to have **three independent, compounding causes**: disabled detection rules, a network-zone definition that made internal reconnaissance invisible, and a background service silently overriding configuration changes to listen on a non-existent interface. Any single one of these would have been enough to cause a miss; together, they represent exactly the kind of layered, easy-to-get-wrong deployment complexity a small organisation without a dedicated security administrator would struggle to fully diagnose — a properly working IDS deployment has more failure points than "install it and it works." That's the real motivating case for this project: even once the "obvious" problems are fixed, getting free security tooling to actually work takes real expertise most under-resourced sites don't have on staff.
 
 ## Next steps
 
-- [ ] Confirm the TCP window-size hypothesis via packet capture
+- [x] Confirm root cause of missed detection (three compounding issues — see Findings)
 - [ ] Add second attack scenario: Hydra brute-force against SSH
 - [ ] Add third attack scenario: periodic beacon-style traffic
 - [ ] Build the lightweight custom detector (Scapy + flow-feature anomaly detection)
